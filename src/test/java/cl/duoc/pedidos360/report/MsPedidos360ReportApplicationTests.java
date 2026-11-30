@@ -4,15 +4,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.Map;
 
+import org.apache.kafka.clients.admin.NewTopic;
+
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.core.Binding;
 import org.springframework.amqp.core.Queue;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
+import org.springframework.kafka.listener.DefaultErrorHandler;
+import org.springframework.kafka.listener.MessageListenerContainer;
 
 /**
- * Levanta el contexto sin MySQL ni RabbitMQ (base H2 en memoria, listeners detenidos)
+ * Levanta el contexto sin MySQL, RabbitMQ ni Kafka (base H2 en memoria, listeners detenidos)
  * y verifica la topología declarada.
  */
 @SpringBootTest(properties = {
@@ -20,7 +25,9 @@ import org.springframework.context.ApplicationContext;
         "spring.datasource.username=sa",
         "spring.datasource.password=",
         "spring.jpa.hibernate.ddl-auto=create-drop",
-        "spring.rabbitmq.listener.simple.auto-startup=false"})
+        "spring.rabbitmq.listener.simple.auto-startup=false",
+        "spring.kafka.listener.auto-startup=false",
+        "spring.kafka.admin.auto-create=false"})
 class MsPedidos360ReportApplicationTests {
 
     @Autowired
@@ -49,5 +56,34 @@ class MsPedidos360ReportApplicationTests {
                 .containsEntry("x-message-ttl", 5000)
                 .containsEntry("x-dead-letter-exchange", "")
                 .containsEntry("x-dead-letter-routing-key", "q.report.orders");
+    }
+
+    @Test
+    void declaraLasDltDeLosDosTopicosConSuRetencion() {
+        Map<String, NewTopic> topics = context.getBeansOfType(NewTopic.class);
+        assertThat(topics.values()).extracting(NewTopic::name)
+                .containsExactlyInAnyOrder("pedidos360.orders.events.DLT", "pedidos360.catalog.stock.DLT");
+        NewTopic dlt = context.getBean("ordersEventsDeadLetterTopic", NewTopic.class);
+        assertThat(dlt.numPartitions()).isEqualTo(3);
+        assertThat(dlt.configs()).containsEntry("cleanup.policy", "delete")
+                .containsEntry("retention.ms", "2592000000");
+        assertThat(context.getBeansOfType(DefaultErrorHandler.class)).hasSize(1);
+    }
+
+    @Test
+    void consumidoresKafkaConSuConsumerGroupYConcurrencia() {
+        KafkaListenerEndpointRegistry registry = context.getBean(KafkaListenerEndpointRegistry.class);
+
+        MessageListenerContainer sales = registry.getListenerContainer("report-sales-analytics");
+        assertThat(sales.getGroupId()).isEqualTo("report-sales-analytics");
+        assertThat(sales.getContainerProperties().getTopics()).containsExactly("pedidos360.orders.events");
+
+        MessageListenerContainer stock = registry.getListenerContainer("report-stock-monitor");
+        assertThat(stock.getGroupId()).isEqualTo("report-stock-monitor");
+        assertThat(stock.getContainerProperties().getTopics()).containsExactly("pedidos360.catalog.stock");
+
+        assertThat(registry.getListenerContainer("report-dlt-monitor").getContainerProperties().getTopics())
+                .containsExactlyInAnyOrder("pedidos360.orders.events.DLT", "pedidos360.catalog.stock.DLT");
+        assertThat(sales.isRunning()).isFalse();
     }
 }

@@ -25,6 +25,33 @@ spring:
         default-requeue-rejected: false
         prefetch: 10
         missing-queues-fatal: false
+  # Cliente Kafka (consumidor). Local con IDE: los 3 brokers publicados en el host. En Docker: kafka1..3:29092
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092,localhost:9093,localhost:9094}
+    client-id: ${spring.application.name}
+    consumer:
+      # ErrorHandlingDeserializer: un JSON ilegible no rompe el poll; llega al error handler, que lo envía a la DLT
+      key-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      auto-offset-reset: earliest     # un grupo nuevo lee el historial completo retenido (replay)
+      enable-auto-commit: false       # el contenedor confirma el offset recién después de procesar (ack-mode)
+      max-poll-records: 50
+      properties:
+        spring.deserializer.key.delegate.class: org.apache.kafka.common.serialization.StringDeserializer
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JacksonJsonDeserializer
+        spring.json.use.type.headers: false               # el tipo lo define cada listener (value.default.type)
+        spring.json.trusted.packages: cl.duoc.pedidos360.report.streaming
+        session.timeout.ms: 45000
+        heartbeat.interval.ms: 3000
+        max.poll.interval.ms: 300000
+        # Rebalanceo incremental: al entrar o salir un consumidor solo se mueven las particiones necesarias
+        partition.assignment.strategy: org.apache.kafka.clients.consumer.CooperativeStickyAssignor
+    listener:
+      ack-mode: record                # commit del offset por registro procesado (o enviado a la DLT)
+      missing-topics-fatal: false     # arranca aunque el productor aún no haya creado el tópico
+    admin:
+      auto-create: ${KAFKA_ENABLED:true}   # crea las DLT declaradas en KafkaConsumerConfig si no existen
+      fail-fast: false
 
 # Única fuente de nombres de RabbitMQ del microservicio: exchanges, colas, DLQ y binding key.
 pedidos360:
@@ -41,6 +68,33 @@ pedidos360:
       retry-queue: q.report.orders.retry
       dlq: q.report.orders.dlq
       binding-key: order.*        # order.created y order.status-changed
+
+  # Streaming (Kafka): analítica en tiempo real. Complementa (no reemplaza) la suscripción RabbitMQ de arriba
+  kafka:
+    # false: el sistema funciona sin Kafka (no se inician los consumidores)
+    enabled: ${KAFKA_ENABLED:true}
+    topics:
+      orders-events: pedidos360.orders.events     # producido por ms-pedidos360-orders
+      catalog-stock: pedidos360.catalog.stock     # producido por ms-pedidos360-catalog (compactado)
+    dead-letter:
+      suffix: .DLT
+      partitions: 3                               # igual que los tópicos de origen
+      replicas: ${KAFKA_TOPIC_REPLICAS:3}
+      retention-ms: 2592000000                    # 30 días para revisar y reprocesar
+    groups:
+      sales-analytics: report-sales-analytics     # ventanas de ventas sobre orders.events
+      stock-monitor: report-stock-monitor         # stock vigente y alertas sobre catalog.stock
+      dead-letter-monitor: report-dlt-monitor     # registra en el log lo que este servicio envió a las DLT
+      concurrency: 3                              # un hilo por partición
+    retry:
+      max-retries: 3                              # 4 intentos en total ante errores recuperables
+      initial-interval-ms: 1000
+      multiplier: 2.0                             # 1 s, 2 s, 4 s
+      max-interval-ms: 10000
+    analytics:
+      window-minutes: 5
+    stock:
+      low-threshold: 5
 
 report:
   zone: ${REPORT_ZONE:America/Santiago}

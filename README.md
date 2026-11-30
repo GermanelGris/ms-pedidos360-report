@@ -52,6 +52,30 @@ ERROR DeadLetterListener : DLQ [<dlq>] mensaje muerto: origen=<cola> motivo=reje
 
 Un mensaje sin `x-death` es uno que el productor reenvió a la DLQ porque no tenía cola de destino (NO_ROUTE).
 
+## Streaming (Kafka) — consumidores
+
+Además de la cola de RabbitMQ, report consume dos tópicos de Kafka para **analítica en tiempo real**:
+
+| Listener | Tópico | Consumer group | Resultado |
+|---|---|---|---|
+| `SalesStreamListener` | `pedidos360.orders.events` | `report-sales-analytics` | Ventanas fijas de 5 minutos: pedidos creados, entregados, cancelados e ingresos (`stream_sales_windows`) |
+| `StockStreamListener` | `pedidos360.catalog.stock` | `report-stock-monitor` | Stock vigente por producto y alerta (`WARN`) bajo el umbral (`stream_product_stock`) |
+| `DeadLetterTopicListener` | `*.DLT` | `report-dlt-monitor` | Registra en el log los eventos que este servicio envió a las DLT |
+
+- **Separación**: los listeners solo validan y delegan; la lógica está en `SalesStreamService` y `StockMonitorService`.
+- **Consumer groups**: `concurrency: 3` (un hilo por partición) y `CooperativeStickyAssignor`. audit lee `catalog.stock` con otro grupo y recibe los mismos eventos.
+- **Offsets**: `enable-auto-commit=false`, `ack-mode: record`, `auto-offset-reset: earliest` (un grupo nuevo procesa el historial retenido).
+- **Idempotencia**: el `eventId` (`kafka:<id>`) se guarda en la misma transacción que el incremento; `@Version` en la ventana evita que dos hilos se pisen (el que pierde se reintenta).
+- **Errores** (`KafkaConsumerConfig`): `ErrorHandlingDeserializer` para JSON ilegible, Bean Validation sobre los DTO (`StreamEventValidator`), `DefaultErrorHandler` con 3 reintentos exponenciales (1 s, 2 s, 4 s) para errores transitorios y `DeadLetterPublishingRecoverer` hacia `<tópico>.DLT`. Los inválidos van a la DLT sin reintentos.
+
+API: `GET /api/report/stream/sales-windows?hours=6` y `GET /api/report/stream/stock?onlyLow=false`.
+
+| Variable | Por defecto |
+|---|---|
+| `KAFKA_ENABLED` | `true` (`false`: el servicio funciona sin Kafka) |
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092,localhost:9093,localhost:9094` (en Docker: `kafka1:29092,kafka2:29092,kafka3:29092`) |
+| `KAFKA_TOPIC_REPLICAS` | `3` |
+
 ## API
 
 | Método | Ruta | Respuesta |
